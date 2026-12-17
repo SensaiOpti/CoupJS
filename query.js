@@ -2,7 +2,9 @@
 const db = require('./database');
 
 async function runQuery() {
-  await db.initDatabase();
+  // Read-only: this never changes anything. If the server is running, what you see can be a few
+  // seconds behind (the server saves in batches).
+  await db.initDatabase({ readOnly: true });
   
   console.log('\n=== USERS ===');
   const users = db.prepare('SELECT * FROM users').all();

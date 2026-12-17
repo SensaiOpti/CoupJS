@@ -4,7 +4,8 @@
   "description": "Multiplayer Coup card game",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "build:css": "tailwindcss -i ./src/tailwind.css -o ./public/tailwind.css --minify"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -16,5 +17,8 @@
     "nodemailer": "^9.0.5",
     "socket.io": "^4.5.4",
     "sql.js": "^1.8.0"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.17"
   }
 }

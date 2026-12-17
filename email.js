@@ -102,7 +102,55 @@ async function sendPasswordResetEmail(toEmail, resetToken) {
   }
 }
 
+/**
+ * Sends the "please confirm this email address" message. Same rules as the reset email: if SMTP
+ * isn't configured the link is printed to the server console instead, and this never throws.
+ */
+async function sendVerificationEmail(toEmail, verifyToken) {
+  const verifyLink = `${getBaseUrl()}/verify-email.html?token=${verifyToken}`;
+
+  if (!isEmailConfigured()) {
+    console.log('');
+    console.log('=== EMAIL NOT CONFIGURED - verification link (would have been emailed) ===');
+    console.log(`To: ${toEmail}`);
+    console.log(`Link: ${verifyLink}`);
+    console.log('==========================================================================');
+    console.log('');
+    return { sent: false, reason: 'not_configured' };
+  }
+
+  try {
+    await getTransporter().sendMail({
+      from: process.env.EMAIL_FROM || process.env.SMTP_USER,
+      to: toEmail,
+      subject: 'Confirm your email address for Coup',
+      text: `Someone (hopefully you) added this email address to a Coup account.\n\n` +
+            `Confirm it here: ${verifyLink}\n\n` +
+            `This link expires in 24 hours. If this wasn't you, ignore this email - the address will not be used.`,
+      html: `
+        <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto;">
+          <h2 style="color: #dc2626;">Confirm your email address</h2>
+          <p>Someone (hopefully you) added this email address to a Coup account.</p>
+          <p>
+            <a href="${verifyLink}" style="display: inline-block; background: #dc2626; color: #fff; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: bold;">
+              Confirm Email
+            </a>
+          </p>
+          <p style="color: #666; font-size: 14px;">Or copy this link: ${verifyLink}</p>
+          <p style="color: #666; font-size: 14px;">This link expires in 24 hours. If this wasn't you, ignore this email - the address will not be used.</p>
+        </div>
+      `
+    });
+    return { sent: true };
+  } catch (error) {
+    console.error('Failed to send verification email:', error.message);
+    console.log(`(Fallback) Verification link for ${toEmail}: ${verifyLink}`);
+    return { sent: false, reason: 'send_error' };
+  }
+}
+
 module.exports = {
   isEmailConfigured,
-  sendPasswordResetEmail
+  sendPasswordResetEmail,
+  sendVerificationEmail
 };

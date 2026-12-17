@@ -6,7 +6,6 @@
   <title>Admin Panel - Coup</title>
   <script src="/profanity-filter.js"></script>
   <script src="/avatar-helper.js"></script>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body {
       margin: 0;
@@ -83,6 +82,7 @@
       transform: translateX(20px);
     }
   </style>
+  <link rel="stylesheet" href="/tailwind.css">
 </head>
 <body class="text-white">
   <div class="max-w-7xl mx-auto p-4 md:p-8">
@@ -210,8 +210,8 @@
         </div>
       </div>
 
-      <!-- Banned IPs -->
-      <div class="stat-card rounded-lg p-6">
+      <!-- Banned IPs (super admin only) -->
+      <div id="bannedIPSection" class="stat-card rounded-lg p-6">
         <h2 class="text-2xl font-bold mb-4">🚫 Banned IP Addresses</h2>
         <div class="space-y-2 max-h-96 overflow-y-auto" id="bannedIPList">
           <!-- Populated by JS -->
@@ -546,6 +546,15 @@
         } else if (action.action_type === 'demote') {
           actionColor = 'text-blue-400';
           actionText = 'DEMOTED TO USER';
+        } else if (action.action_type === 'ip_ban') {
+          actionColor = 'text-orange-400 font-bold';
+          actionText = 'IP BANNED';
+        } else if (action.action_type === 'ip_unban') {
+          actionColor = 'text-green-400';
+          actionText = 'IP UNBANNED';
+        } else if (action.action_type === 'password_reset') {
+          actionColor = 'text-teal-400';
+          actionText = 'PASSWORD RESET';
         }
         
         return `
@@ -559,7 +568,7 @@
               <div class="text-xs text-gray-500">${date}</div>
             </div>
             <div class="text-xs text-gray-400 mt-1">
-              By: ${escapeHtml(action.moderator_username || 'Unknown Admin')}
+              By: ${escapeHtml(action.moderator_username || (String(action.action_type).startsWith('ip_') ? 'Server console' : 'Unknown Admin'))}
               ${action.reason ? ` | Reason: ${escapeHtml(action.reason)}` : ''}
             </div>
           </div>
@@ -999,6 +1008,11 @@
     }
 
     async function loadBannedIPs() {
+      // IP bans are a super admin tool: other admins neither see nor manage them
+      if (currentRole !== 'admin') {
+        document.getElementById('bannedIPSection').classList.add('hidden');
+        return;
+      }
       try {
         const res = await fetch(`${API_BASE}/api/moderation/banned-ips`, {
           headers: { 'Authorization': `Bearer ${authToken}` }
@@ -1047,7 +1061,7 @@
     function banIP(ip, username) {
       currentAction = { type: 'banIP', ip, username };
       document.getElementById('modalTitle').textContent = 'Ban IP Address';
-      document.getElementById('modalDesc').textContent = `Ban IP address ${ip} (${username})? This will immediately disconnect them and prevent reconnection.`;
+      document.getElementById('modalDesc').textContent = `Ban IP address ${ip} (${username})? This will immediately disconnect them and prevent reconnection. Everyone else on the same network (a household, school or office) is blocked too.`;
       document.getElementById('banIPOption').classList.add('hidden');
       document.getElementById('reasonField').classList.remove('hidden');
       document.getElementById('passwordField').classList.add('hidden');

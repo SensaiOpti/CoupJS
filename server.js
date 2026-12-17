@@ -14,7 +14,7 @@ const auth = require('./auth');
 const db = require('./database');
 const emailService = require('./email');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'coup-secret-key-change-in-production';
+const JWT_SECRET = auth.JWT_SECRET; // (generated and remembered by auth.js if not set in .env)
 
 // Returns subfolder names found under public/images/cards (each is a deck style).
 // Falls back to ['default'] if the folder is missing/empty so the app never has zero options.
@@ -342,26 +342,29 @@ const app = express();
 const server = http.createServer(app);
 
 // --- Security headers -------------------------------------------------------
-// helmet's defaults assume a fairly "vanilla" app and would break this one
-// outright: script-src-attr defaults to 'none', which blocks every inline
-// onclick="..." handler (used throughout this codebase), and the default
-// script-src would block both external scripts this app actually loads
-// (Tailwind's Play CDN and the socket.io client CDN fallback). The directives
-// below are built from an actual audit of every external resource this app
-// references (see README.md "Configuration"), not helmet's generic default.
+// Every script and stylesheet the pages use is now served by this server itself (the Tailwind
+// stylesheet is built into public/tailwind.css, and the socket.io client comes from
+// /socket.io/socket.io.js), so the policy allows NOTHING from other sites. That matters because
+// logins are kept in localStorage, where any script that runs on the page could read them.
 //
-// Because the app relies on inline <script> blocks and inline onclick
-// handlers throughout, 'unsafe-inline' is unavoidable for script-src/
-// script-src-attr without a much larger refactor - this CSP still adds real
-// value (nothing can load a script/style/connection from an origin outside
-// this explicit allowlist even if some other injection point were ever
-// found), but it is not a full defense against script injection on its own.
+// helmet's defaults would break this app outright: script-src-attr defaults to 'none', which blocks
+// every inline onclick="..." handler (used throughout the pages). 'unsafe-inline' is unavoidable
+// for scripts and styles without a much larger refactor, so this policy stops anything being
+// pulled in from OUTSIDE (a compromised CDN, an injected <script src>), but it is not a defence
+// against script injected inline - which is what escaping all displayed text is for.
 //
-// Defaults to report-only: violations show up in the browser console instead
-// of anything actually being blocked, so a misjudged directive can't break a
-// live deployment. Set CSP_ENFORCE=true once you've checked your own
-// instance's console for unexpected violations (e.g. if you've added custom
-// assets that load from somewhere not covered below).
+// Defaults to report-only: violations show up in the browser console instead of anything being
+// blocked, so a misjudged directive can't break a live deployment. Set CSP_ENFORCE=true once
+// you've loaded each page with the console open and seen no violations (see README.md).
+// Some browsers (older Safari in particular) don't count 'self' as covering a WebSocket to the same
+// host, so name it explicitly. Only used when the Host header looks like a plain hostname[:port].
+function cspWebSocketSource(scheme) {
+  return (req) => {
+    const host = String((req && req.headers && req.headers.host) || '');
+    return /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host) ? `${scheme}://${host}` : "'self'";
+  };
+}
+
 const CSP_ENFORCE = process.env.CSP_ENFORCE === 'true';
 if (!CSP_ENFORCE) {
   console.log('ℹ️  Content-Security-Policy is running in report-only mode (violations are logged in the browser console, nothing is blocked). Set CSP_ENFORCE=true once verified - see README.md "Configuration".');
@@ -372,12 +375,12 @@ app.use(helmet({
     reportOnly: !CSP_ENFORCE,
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "'unsafe-inline'", 'https://cdn.tailwindcss.com', 'https://cdn.socket.io'],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
       scriptSrcAttr: ["'unsafe-inline'"], // covers onclick="..." and similar inline event handler attributes
       styleSrc: ["'self'", "'unsafe-inline'"], // Tailwind's CDN injects <style> tags at runtime; a handful of pages also use inline style=""
       imgSrc: ["'self'", 'data:'],
       fontSrc: ["'self'"],
-      connectSrc: ["'self'"], // all API/socket.io traffic is same-origin
+      connectSrc: ["'self'", cspWebSocketSource('ws'), cspWebSocketSource('wss')], // all API/socket.io traffic is same-origin
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       formAction: ["'self'"],
@@ -592,6 +595,20 @@ const resetIpLimiter = rateLimit({
   message: tooManyMessage('Too many attempts. Please try again later.')
 });
 
+// Verification emails go to an address somebody typed in, so they're capped per ACCOUNT (an
+// account can't be used to flood a stranger's inbox) as well as per IP. Every request counts.
+const emailSendLimiter = rateLimit({
+  ...limiterDefaults,
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  keyGenerator: (req) => {
+    const token = req.headers.authorization?.split(' ')[1] || req.body?.token;
+    const verification = typeof token === 'string' ? auth.verifyToken(token) : { success: false };
+    return verification.success ? `u:${verification.user.id}` : rateLimitKey(req);
+  },
+  message: tooManyMessage('Too many verification emails requested. Please try again later.')
+});
+
 // Creating accounts - not trying to guess a secret, but worth capping so one
 // address can't mass-produce accounts. (Sized so a classroom can all sign up.)
 const accountCreationLimiter = rateLimit({
@@ -641,7 +658,14 @@ app.post('/api/register', accountCreationLimiter, asyncRoute(async (req, res) =>
   const result = await auth.register(username, password, email);
   
   if (result.success) {
-    res.json(result);
+    // The verification token is for the email only - it must never reach the browser
+    const { _verification, ...publicResult } = result;
+    if (_verification) {
+      emailService.sendVerificationEmail(_verification.email, _verification.token).catch(err => {
+        console.error('Error sending verification email:', err);
+      });
+    }
+    res.json({ ...publicResult, emailVerificationSent: !!_verification });
   } else {
     res.status(400).json(result);
   }
@@ -777,13 +801,15 @@ app.get('/api/user/settings', (req, res) => {
   if (!verification.success) return res.status(401).json({ error: 'Unauthorized' });
   
   try {
-    const user = db.prepare('SELECT deck_preference, sound_preference, privacy_settings, bio, email, profanity_filter, avatar FROM users WHERE id = ?').get(verification.user.id);
+    const user = db.prepare('SELECT deck_preference, sound_preference, privacy_settings, bio, email, email_verified, pending_email, profanity_filter, avatar FROM users WHERE id = ?').get(verification.user.id);
     const privacy = JSON.parse(user.privacy_settings || '{}');
     res.json({
       deckPreference: user.deck_preference || 'default',
       soundPreference: user.sound_preference || 'default',
       bio: user.bio || '',
       email: user.email || '',
+      emailVerified: user.email_verified === 1,
+      pendingEmail: user.pending_email || '',
       profanityFilter: user.profanity_filter === 1,
       avatar: user.avatar || '👤',
       privacy: {
@@ -807,7 +833,7 @@ app.post('/api/user/settings', (req, res) => {
   if (!verification.success) return res.status(401).json({ error: 'Unauthorized' });
   
   try {
-    const { privacy, deckPreference, soundPreference, bio, email, profanityFilter, avatar } = req.body;
+    const { privacy, deckPreference, soundPreference, bio, profanityFilter, avatar } = req.body;
     
     // Build update
     const user = db.prepare('SELECT deck_preference, sound_preference, privacy_settings, bio, email, profanity_filter, avatar FROM users WHERE id = ?').get(verification.user.id);
@@ -834,21 +860,9 @@ app.post('/api/user/settings', (req, res) => {
     // Limit bio to 250 characters
     const newBio = typeof bio === 'string' ? bio.substring(0, 250) : user.bio || '';
     
-    // Update email (optional, can be empty)
-    const newEmail = typeof email === 'string' ? email.trim() : user.email || '';
-    
-    // If setting a non-empty email, make sure no other account already uses it -
-    // password reset looks accounts up by email, and a duplicate would make that
-    // ambiguous (we intentionally refuse to guess which account to reset in that case).
-    if (newEmail) {
-      const existing = db.prepare(
-        'SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?'
-      ).get(newEmail, verification.user.id);
-      if (existing) {
-        return res.status(400).json({ error: 'That email address is already in use by another account.' });
-      }
-    }
-    
+    // (The email address is NOT changed here any more. It needs the current password and a
+    // confirmation link - see POST /api/user/email.)
+
     // Profanity filter (boolean to integer)
     const newProfanityFilter = profanityFilter === true ? 1 : 0;
     
@@ -857,14 +871,61 @@ app.post('/api/user/settings', (req, res) => {
     // content) is rejected and the user keeps their existing avatar.
     const newAvatar = isValidAvatarValue(avatar) ? avatar : (user.avatar || '👤');
     
-    db.prepare('UPDATE users SET privacy_settings = ?, deck_preference = ?, sound_preference = ?, bio = ?, email = ?, profanity_filter = ?, avatar = ? WHERE id = ?')
-      .run(JSON.stringify(newPrivacy), newDeck, newSound, newBio, newEmail, newProfanityFilter, newAvatar, verification.user.id);
+    db.prepare('UPDATE users SET privacy_settings = ?, deck_preference = ?, sound_preference = ?, bio = ?, profanity_filter = ?, avatar = ? WHERE id = ?')
+      .run(JSON.stringify(newPrivacy), newDeck, newSound, newBio, newProfanityFilter, newAvatar, verification.user.id);
     db.saveDatabase();
     
     res.json({ success: true });
   } catch (error) {
     console.error('Error saving settings:', error);
     res.status(500).json({ error: 'Failed to save settings' });
+  }
+});
+
+// POST /api/user/email - Set, change or remove your email address.
+// Needs your current password. A new address is emailed a confirmation link and isn't used for
+// anything (in particular password reset) until it has been confirmed.
+app.post('/api/user/email', accountActionLimiter, emailSendLimiter, asyncRoute(async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1] || req.body.token;
+  const verification = auth.verifyToken(token);
+  if (!verification.success) return res.status(401).json({ error: 'Unauthorized' });
+
+  const { email, currentPassword } = req.body;
+  const result = await auth.changeEmail(verification.user.id, currentPassword, email);
+  if (!result.success) {
+    return res.status(400).json({ error: result.error });
+  }
+
+  if (result.verification) {
+    emailService.sendVerificationEmail(result.verification.email, result.verification.token).catch(err => {
+      console.error('Error sending verification email:', err);
+    });
+  }
+  res.json({ success: true, status: result.status });
+}, 'Failed to update email'));
+
+// POST /api/user/email/resend - Send the confirmation link again
+app.post('/api/user/email/resend', emailSendLimiter, (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1] || req.body.token;
+  const verification = auth.verifyToken(token);
+  if (!verification.success) return res.status(401).json({ error: 'Unauthorized' });
+
+  const result = auth.resendEmailVerification(verification.user.id);
+  if (!result.success) return res.status(400).json({ error: result.error });
+
+  emailService.sendVerificationEmail(result.verification.email, result.verification.token).catch(err => {
+    console.error('Error sending verification email:', err);
+  });
+  res.json({ success: true });
+});
+
+// POST /api/verify-email - Confirm an address from the emailed link (no login needed: the link is the proof)
+app.post('/api/verify-email', resetIpLimiter, (req, res) => {
+  const result = auth.confirmEmailWithToken(req.body && req.body.token);
+  if (result.success) {
+    res.json({ success: true });
+  } else {
+    res.status(400).json({ success: false, error: result.error });
   }
 });
 
@@ -910,7 +971,7 @@ app.post('/api/user/change-password', accountActionLimiter, asyncRoute(async (re
     const latest = db.prepare('SELECT token_version FROM users WHERE id = ?').get(verification.user.id);
     const newTokenVersion = ((latest && latest.token_version) || 0) + 1;
     db.prepare('UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?').run(newHash, newTokenVersion, verification.user.id);
-    db.saveDatabase();
+    db.saveDatabaseNow();
 
     const newToken = auth.signToken(verification.user.id, verification.user.username, newTokenVersion);
     
@@ -1068,7 +1129,7 @@ app.post('/api/moderation/reset-password', requireModerator, asyncRoute(async (r
       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
     `).run(userId, req.moderator.id, 'password_reset', 'Password reset by admin');
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
 
     // Kick any session the target already has open right now, not just
     // future reconnect attempts - matches disconnectUser()'s use for bans,
@@ -1082,6 +1143,39 @@ app.post('/api/moderation/reset-password', requireModerator, asyncRoute(async (r
     res.status(500).json({ error: 'Failed to reset password' });
   }
 }, 'Failed to reset password'));
+
+// Super admin only (the 'admin' role; the UI calls it "Super Admin"). Runs after requireModerator.
+function requireSuperAdmin(req, res, next) {
+  if (!req.moderator || req.moderator.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the super admin can manage IP bans' });
+  }
+  next();
+}
+
+// Addresses an IP ban must never be placed on: ones that are only ever "this machine" or "inside a
+// network" (loopback, private, link-local, carrier-grade NAT, multicast, reserved). Seen by the server,
+// they usually mean a proxy is misconfigured (see TRUST_PROXY), and banning one would lock out
+// everybody at once - including you.
+const NON_BANNABLE_IPS = new net.BlockList();
+[
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.168.0.0', 16], ['224.0.0.0', 4], ['240.0.0.0', 4]
+].forEach(([address, prefix]) => NON_BANNABLE_IPS.addSubnet(address, prefix, 'ipv4'));
+NON_BANNABLE_IPS.addAddress('::', 'ipv6');
+NON_BANNABLE_IPS.addAddress('::1', 'ipv6');
+NON_BANNABLE_IPS.addSubnet('fc00::', 7, 'ipv6');
+NON_BANNABLE_IPS.addSubnet('fe80::', 10, 'ipv6');
+NON_BANNABLE_IPS.addSubnet('ff00::', 8, 'ipv6');
+function isNonBannableIp(ip) {
+  const normalized = normalizeIp(ip);
+  const family = net.isIPv4(normalized) ? 'ipv4' : (net.isIPv6(normalized) ? 'ipv6' : null);
+  return !family || NON_BANNABLE_IPS.check(normalized, family);
+}
+
+function logIpAction(ip, actionType, moderatorId, reason) {
+  db.prepare(`INSERT INTO ip_ban_log (ip_address, action_type, moderator_user_id, reason) VALUES (?, ?, ?, ?)`)
+    .run(ip, actionType, moderatorId || null, reason || null);
+}
 
 // Admin middleware
 function requireModerator(req, res, next) {
@@ -1119,7 +1213,7 @@ function checkBanStatus(userId) {
     } else {
       // Timeout expired, clear it
       db.prepare('UPDATE users SET timeout_until = NULL WHERE id = ?').run(userId);
-      db.saveDatabase();
+      db.saveDatabaseNow();
     }
   }
   
@@ -1178,7 +1272,7 @@ app.post('/api/moderation/timeout', requireModerator, (req, res) => {
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(userId, req.moderator.id, 'timeout', reason || 'No reason provided', 24, expiresAt);
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
 
     // Don't just block future connections - kick them out right now if
     // they're already connected, rather than leaving an active session
@@ -1219,7 +1313,7 @@ app.post('/api/moderation/ban', requireModerator, (req, res) => {
       VALUES (?, ?, ?, ?)
     `).run(userId, req.moderator.id, 'ban', reason || 'No reason provided');
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
 
     // Don't just block future connections - kick them out right now if
     // they're already connected, rather than leaving an active session
@@ -1254,7 +1348,7 @@ app.post('/api/moderation/unban', requireModerator, (req, res) => {
       VALUES (?, ?, ?, ?)
     `).run(userId, req.moderator.id, 'unban', reason || 'Ban/timeout lifted');
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
     
     res.json({ success: true, message: 'Ban/timeout lifted' });
   } catch (error) {
@@ -1263,24 +1357,37 @@ app.post('/api/moderation/unban', requireModerator, (req, res) => {
   }
 });
 
-// GET /api/moderation/log - View moderation action log
+// GET /api/moderation/log - View moderation action log (account actions and IP bans together)
 app.get('/api/moderation/log', requireModerator, (req, res) => {
   try {
-    const limit = parseInt(req.query.limit) || 50;
-    
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    // Moderators can't manage IP bans, so they don't see the addresses either
+    const canSeeIps = req.moderator.role === 'admin';
+
     const actions = db.prepare(`
-      SELECT 
-        ma.*,
-        target.username as target_username,
-        mod.username as moderator_username
-      FROM moderation_actions ma
-      LEFT JOIN users target ON ma.target_user_id = target.id
-      LEFT JOIN users mod ON ma.moderator_user_id = mod.id
-      ORDER BY ma.created_at DESC
+      SELECT * FROM (
+        SELECT 
+          ma.id, ma.target_user_id, ma.moderator_user_id, ma.action_type, ma.reason,
+          ma.duration_hours, ma.expires_at, ma.created_at,
+          target.username as target_username,
+          mod.username as moderator_username
+        FROM moderation_actions ma
+        LEFT JOIN users target ON ma.target_user_id = target.id
+        LEFT JOIN users mod ON ma.moderator_user_id = mod.id
+        UNION ALL
+        SELECT
+          -il.id, NULL, il.moderator_user_id, il.action_type, il.reason,
+          NULL, NULL, il.created_at,
+          il.ip_address,
+          mod.username
+        FROM ip_ban_log il
+        LEFT JOIN users mod ON il.moderator_user_id = mod.id
+      )
+      ORDER BY created_at DESC, id DESC
       LIMIT ?
     `).all(limit);
-    
-    res.json({ actions });
+
+    res.json({ actions: canSeeIps ? actions : actions.filter(a => !String(a.action_type).startsWith('ip_')) });
   } catch (error) {
     console.error('Error fetching mod log:', error);
     res.status(500).json({ error: 'Failed to fetch moderation log' });
@@ -1322,7 +1429,7 @@ app.post('/api/moderation/promote', requireModerator, (req, res) => {
       VALUES (?, ?, ?, ?)
     `).run(userId, req.moderator.id, 'promote', cleanReason(req.body.reason) || 'Promoted to admin');
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
     
     res.json({ success: true, message: 'User promoted to admin' });
   } catch (error) {
@@ -1363,7 +1470,7 @@ app.post('/api/moderation/demote', requireModerator, (req, res) => {
       VALUES (?, ?, ?, ?)
     `).run(userId, req.moderator.id, 'demote', cleanReason(req.body.reason) || 'Demoted to user');
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
     
     res.json({ success: true, message: 'User demoted to regular user' });
   } catch (error) {
@@ -1372,8 +1479,8 @@ app.post('/api/moderation/demote', requireModerator, (req, res) => {
   }
 });
 
-// POST /api/moderation/ban-ip - Ban an IP address
-app.post('/api/moderation/ban-ip', requireModerator, (req, res) => {
+// POST /api/moderation/ban-ip - Ban an IP address (super admin only)
+app.post('/api/moderation/ban-ip', requireModerator, requireSuperAdmin, (req, res) => {
   try {
     const ip = normalizeIp(typeof req.body.ip === 'string' ? req.body.ip : '');
     
@@ -1381,7 +1488,13 @@ app.post('/api/moderation/ban-ip', requireModerator, (req, res) => {
       return res.status(400).json({ error: 'A valid IP address is required' });
     }
 
-    // Two ways an IP ban can lock the wrong people out: banning the address you
+    // Loopback, private and similar addresses are never a real visitor - banning one would lock out
+    // everyone (usually it means TRUST_PROXY isn't set up for a proxy/tunnel in front of the server).
+    if (isNonBannableIp(ip)) {
+      return res.status(400).json({ error: 'That is a private or local address, not a visitor on the internet. Banning it could lock everyone out. (If every visitor appears to have this address, check the TRUST_PROXY setting.)' });
+    }
+
+    // Two more ways an IP ban can lock the wrong people out: banning the address you
     // are using yourself, and banning one a staff member is online from right
     // now. (Remember an IP address can be shared by many people - a whole
     // household or school - and a ban applies to all of them.)
@@ -1401,12 +1514,14 @@ app.post('/api/moderation/ban-ip', requireModerator, (req, res) => {
       return res.status(400).json({ error: 'IP address already banned' });
     }
     
+    const reason = cleanReason(req.body.reason) || 'No reason provided';
     db.prepare(`
       INSERT INTO banned_ips (ip_address, reason, banned_by)
       VALUES (?, ?, ?)
-    `).run(ip, cleanReason(req.body.reason) || 'No reason provided', req.moderator.id);
+    `).run(ip, reason, req.moderator.id);
+    logIpAction(ip, 'ip_ban', req.moderator.id, reason);
     
-    db.saveDatabase();
+    db.saveDatabaseNow();
     
     // Disconnect any active connections from this IP
     disconnectIP(ip);
@@ -1418,8 +1533,9 @@ app.post('/api/moderation/ban-ip', requireModerator, (req, res) => {
   }
 });
 
-// POST /api/moderation/unban-ip - Unban an IP address
-app.post('/api/moderation/unban-ip', requireModerator, (req, res) => {
+// POST /api/moderation/unban-ip - Unban an IP address (super admin only).
+// If you ever ban yourself out, stop the server and run: node unban-ip.js <address>
+app.post('/api/moderation/unban-ip', requireModerator, requireSuperAdmin, (req, res) => {
   try {
     const ip = normalizeIp(typeof req.body.ip === 'string' ? req.body.ip : '');
     
@@ -1429,7 +1545,8 @@ app.post('/api/moderation/unban-ip', requireModerator, (req, res) => {
     
     const variants = ipVariants(ip);
     db.prepare(`DELETE FROM banned_ips WHERE ip_address IN (${variants.map(() => '?').join(',')})`).run(...variants);
-    db.saveDatabase();
+    logIpAction(ip, 'ip_unban', req.moderator.id, cleanReason(req.body.reason));
+    db.saveDatabaseNow();
     
     res.json({ success: true, message: 'IP address unbanned' });
   } catch (error) {
@@ -1438,8 +1555,8 @@ app.post('/api/moderation/unban-ip', requireModerator, (req, res) => {
   }
 });
 
-// GET /api/moderation/banned-ips - Get list of banned IPs
-app.get('/api/moderation/banned-ips', requireModerator, (req, res) => {
+// GET /api/moderation/banned-ips - Get list of banned IPs (super admin only)
+app.get('/api/moderation/banned-ips', requireModerator, requireSuperAdmin, (req, res) => {
   try {
     const bannedIPs = db.prepare(`
       SELECT 
@@ -1488,7 +1605,7 @@ app.get('/api/moderation/online-users', requireModerator, (req, res) => {
         userId: user.userId,
         inGame: user.inGame,
         role: user.role || 'user',
-        ip: user.ip || 'unknown',
+        ip: req.moderator.role === 'admin' ? (user.ip || 'unknown') : null, // addresses are for the super admin, who is the only one who can act on them
         avatar: avatar,
         elo: elo
       };
@@ -1544,6 +1661,7 @@ app.get('/create-game.html', (req, res) => {
 const rooms = new Map();
 const disconnectionTimers = new Map(); // Map of playerId -> timeout
 const DISCONNECTION_GRACE_PERIOD = 30000; // 30 seconds
+const DECISION_TIMEOUT_MS = 15000; // how long anyone gets to respond / reveal / choose before the server decides for them
 
 // --- Socket.io rate limiting ---
 // express-rate-limit only works on HTTP requests, so socket events (chat spam,
@@ -1564,6 +1682,39 @@ function isSocketRateLimited(key, maxEvents, windowMs) {
   recent.push(now);
   socketEventTimestamps.set(key, recent);
   return false;
+}
+
+// Like isSocketRateLimited(), but only LOOKS at the budget - it doesn't spend any of it.
+// Used where only failures should count (see checkRoomPassword).
+function isSocketRateExhausted(key, maxEvents, windowMs) {
+  const now = Date.now();
+  const recent = (socketEventTimestamps.get(key) || []).filter(t => now - t < windowMs);
+  return recent.length >= maxEvents;
+}
+
+function recordSocketRateEvent(key) {
+  const list = socketEventTimestamps.get(key) || [];
+  list.push(Date.now());
+  socketEventTimestamps.set(key, list);
+}
+
+// Room password check shared by previewRoom and joinRoom. Only WRONG passwords use up the
+// 5-per-minute budget (per IP and room). Before, every attempt - including correct ones, and
+// both the preview and the join of a single person - counted, so only about two people a
+// minute from one network could get into a password-protected room.
+function checkRoomPassword(room, roomCode, clientIP, supplied) {
+  const key = `${clientIP}:joinRoomPassword:${roomCode}`;
+  if (isSocketRateExhausted(key, 5, 60000)) {
+    return { ok: false, error: 'Too many incorrect password attempts. Please wait a minute and try again.' };
+  }
+  const given = typeof supplied === 'string' ? supplied : '';
+  if (!given) {
+    // Not a guess - the client just hasn't been asked for the password yet
+    return { ok: false, passwordRequired: true, error: 'This room is password protected' };
+  }
+  if (tokensMatch(room.password, given)) return { ok: true };
+  recordSocketRateEvent(key);
+  return { ok: false, passwordRequired: true, error: 'Incorrect password' };
 }
 
 function clearSocketRateLimits(socketId) {
@@ -1655,6 +1806,7 @@ function createRoom(roomCode, options = {}) {
     actionInProgress: null,
     gameLog: [],
     logSeq: 0, // id of the most recent log entry (see appendLog)
+    turnOpen: false, // true while the current player is yet to act (see "Keeping a game moving")
     rematchInvites: new Set(), // one-time passes for people coming over from the previous game (see playAgain)
     pendingResponses: new Set(),
     useInquisitor: options.useInquisitor || false,
@@ -1802,6 +1954,324 @@ function clearActionAndTimeout(room) {
   room.actionInProgress = null;
 }
 
+// ===========================================================================
+// Keeping a game moving
+// ===========================================================================
+// A game is a chain of "somebody has to do something" steps, each with a clock. The chain used to
+// break when a player LEFT (forfeited) halfway through one: the step waiting for them was never
+// re-checked, nothing restarted its clock, and the game sat there forever. Everything below
+// exists so that whenever the set of people who can act changes - someone responds, forfeits,
+// is banned, or reconnects - the game is re-examined and either moves on or is told exactly
+// what it is still waiting for.
+//
+//   room.turnOpen   true from the moment a turn begins until the current player's action is
+//                   accepted. It's what tells "their turn hasn't started yet" apart from "their
+//                   action is finished and we're just waiting for reveals to complete".
+//   settleAction()  the single place that decides what an action waiting for responses does next
+//   reconcileGame() "has anything stalled?" - safe to call at any time
+
+function clearPlayerTimers(player) {
+  ['revealTimeout', 'exchangeTimeout', 'showCardTimeout', 'examineTimeout'].forEach(key => {
+    if (player[key]) {
+      clearTimeout(player[key]);
+      player[key] = null;
+    }
+  });
+}
+
+function stopResponseTimer(room) {
+  if (room.responseTimeout) {
+    clearTimeout(room.responseTimeout);
+    room.responseTimeout = null;
+  }
+  if (room.actionInProgress && room.actionInProgress.responseTimeout) {
+    clearTimeout(room.actionInProgress.responseTimeout);
+    room.actionInProgress.responseTimeout = null;
+  }
+}
+
+// Starts the clock for the people the current action is waiting on. The callback remembers WHICH
+// action it belongs to: if that action has been finished or replaced by the time it fires, it does
+// nothing. (Several code paths used to drop an action without stopping its clock, and the old
+// clock then resolved the NEXT player's action early.)
+function startResponseTimer(room) {
+  const action = room.actionInProgress;
+  if (!action) return;
+  stopResponseTimer(room);
+
+  const timer = setTimeout(() => {
+    if (room.actionInProgress !== action || room.state !== 'playing') return;
+    action.responseTimeout = null;
+    room.responseTimeout = null;
+    if (action.pendingChallengeResolution || action.pendingBlockChallengeResolution) return;
+
+    if (action.phase === 'block') {
+      finishUnchallengedBlock(room);
+    } else if (action.phase === 'waiting') {
+      if (action.action === 'foreignAid') {
+        addLogToRoom(room, `No one blocked Foreign Aid`, 'info');
+      }
+      resolveAction(room);
+    }
+    emitToRoom(room.code, 'gameState');
+  }, DECISION_TIMEOUT_MS);
+
+  action.responseTimeout = timer;
+  room.responseTimeout = timer;
+}
+
+function anyoneOwesSomething(room) {
+  return room.players.some(p => p.mustRevealInfluence || p.mustChooseExchange || p.mustShowCardToExaminer || p.mustChooseExamine);
+}
+
+// If the current player's action is finished but nothing ever started the next turn, start it.
+function advanceIfStalled(room) {
+  if (room.state !== 'playing') return;
+  if (room.turnOpen) return;                // their turn is simply still waiting for them to act
+  if (room.actionInProgress) return;        // an action is still being decided
+  if (anyoneOwesSomething(room)) return;    // whoever finishes their reveal/choice will advance the turn
+  nextTurn(room);
+}
+
+// Who is the current action still waiting to have back? (alive, but disconnected)
+function playersWeAreWaitingFor(room) {
+  const action = room.actionInProgress;
+  if (!action) return [];
+  const away = p => !!p && p.alive && !p.hasLeft && p.disconnected;
+  if (action.phase === 'block') {
+    return room.players.filter(p => away(p) && p.id !== action.blockerId);
+  }
+  const target = action.targetId ? getPlayerById(room, action.targetId) : null;
+  return away(target) ? [target] : [];
+}
+
+function pauseAction(room, waitingOn) {
+  const action = room.actionInProgress;
+  if (!action) return;
+  stopResponseTimer(room);
+  if (action.pausedForDisconnection) return;
+  action.pausedForDisconnection = true;
+  const names = waitingOn.map(p => getDisplayName(room, p)).join(', ');
+  addLogToRoom(room, `Waiting for ${names} to reconnect to respond${action.phase === 'block' ? ' to block' : ' to this action'}...`, 'info');
+}
+
+// A block nobody challenged (or that everyone who could challenge has accepted) stands.
+function finishUnchallengedBlock(room) {
+  const action = room.actionInProgress;
+  if (!action || action.phase !== 'block') return;
+  const blocker = getPlayerById(room, action.blockerId);
+  const originalActor = getPlayerById(room, action.playerId);
+
+  if (blocker && blocker.gameStats) {
+    const hasCard = blocker.influences.some(inf => !inf.revealed && inf.card === action.blockCard);
+    if (hasCard) {
+      blocker.gameStats.claimsDefended += 1;     // had the card
+    } else {
+      blocker.gameStats.bluffsSucceeded += 1;    // didn't - a successful bluff
+    }
+    if (action.action === 'steal') {
+      blocker.gameStats.stealsBlocked += 1;
+    } else if (action.action === 'assassinate') {
+      blocker.gameStats.contessaSucceeded += 1;
+    } else if (action.action === 'foreignAid') {
+      blocker.gameStats.foreignaidblockSucceeded += 1;
+    }
+  }
+  if (originalActor && originalActor.gameStats) {
+    if (action.action === 'foreignAid') {
+      originalActor.gameStats.foreignaidDenied += 1;
+    } else if (action.action === 'assassinate') {
+      originalActor.gameStats.assassinationsFailed += 1;
+    }
+  }
+
+  if (action.action === 'foreignAid') {
+    addLogToRoom(room, `No one challenges the block. Foreign Aid is blocked!`, 'success', action.blockCard);
+  } else {
+    addLogToRoom(room, `No one challenges the block. The action is blocked!`, 'success', action.blockCard);
+  }
+  clearActionAndTimeout(room);
+  nextTurn(room);
+}
+
+// Ends the current action without it taking effect (its target, or the whole table, has left).
+// `refund` returns an Assassinate's upfront 3 coins - used when the target walked out.
+function cancelAction(room, message, refund) {
+  const action = room.actionInProgress;
+  if (!action) return;
+  if (refund && action.action === 'assassinate') {
+    const actor = getPlayerById(room, action.playerId);
+    const cost = ACTIONS.assassinate.cost;
+    if (actor && actor.alive) {
+      actor.coins += cost;
+      if (actor.gameStats) actor.gameStats.coinsSpent -= cost;
+    }
+  }
+  clearActionAndTimeout(room);
+  room.pendingResponses = new Set();
+  addLogToRoom(room, message, 'info');
+  advanceIfStalled(room);
+}
+
+// Decides what an action that is waiting for responses does next. Called whenever the picture
+// might have changed: a response came in, somebody forfeited, somebody reconnected, a reveal
+// finished. It is safe to call repeatedly. `initial` is set when the action (or a block) has
+// just been announced.
+function settleAction(room, { initial = false } = {}) {
+  const action = room.actionInProgress;
+  if (!action || room.state !== 'playing') return;
+  if (action.phase !== 'waiting' && action.phase !== 'block') return;
+
+  // The player whose action this is has gone: it's void.
+  const actor = getPlayerById(room, action.playerId);
+  if (!actor || !actor.alive) {
+    clearActionAndTimeout(room);
+    room.pendingResponses = new Set();
+    advanceIfStalled(room);
+    return;
+  }
+
+  // A block that is being challenged: if the blocker left, their block is void.
+  if (action.pendingBlockChallengeResolution) {
+    const blocker = getPlayerById(room, action.pendingBlockChallengeResolution.blockerId);
+    if (blocker && blocker.alive) return; // still revealing - revealInfluence() continues from there
+    delete action.pendingBlockChallengeResolution;
+    addLogToRoom(room, `${blocker ? getDisplayName(room, blocker) : 'The blocker'} left the game, so the block is void`, 'info');
+    stopResponseTimer(room);
+    if (action.targetId) {
+      cancelAction(room, `The action is cancelled`, true);
+    } else {
+      resolveAction(room);
+    }
+    return;
+  }
+  // The actor is mid-challenge: let it play out. (If the actor leaves, the check above ends it.)
+  if (action.pendingChallengeResolution) return;
+
+  // The target left (or was eliminated) - nothing left to act on.
+  const target = action.targetId ? getPlayerById(room, action.targetId) : null;
+  if (action.targetId && (!target || !target.alive)) {
+    const who = target ? getDisplayName(room, target) : 'The target';
+    cancelAction(room, `${who} is no longer in the game, so the action is cancelled`, !!(target && target.hasLeft));
+    return;
+  }
+
+  // Stop waiting for anybody who can no longer answer.
+  let removed = 0;
+  for (const id of Array.from(room.pendingResponses)) {
+    const p = getPlayerById(room, id);
+    if (!p || !p.alive || p.hasLeft) {
+      room.pendingResponses.delete(id);
+      removed++;
+    }
+  }
+  if (removed) action.totalResponders = Math.max(0, (action.totalResponders || 0) - removed);
+  action.respondedCount = Math.max(0, (action.totalResponders || 0) - room.pendingResponses.size);
+
+  // A block whose blocker has left (only possible for untargeted actions, i.e. Foreign Aid).
+  if (action.phase === 'block') {
+    const blocker = getPlayerById(room, action.blockerId);
+    if (!blocker || !blocker.alive) {
+      addLogToRoom(room, `${blocker ? getDisplayName(room, blocker) : 'The blocker'} left the game, so the block is void`, 'info');
+      stopResponseTimer(room);
+      resolveAction(room);
+      return;
+    }
+  }
+
+  // Someone is still choosing a card to lose; revealInfluence() calls us again when they're done.
+  if (room.players.some(p => p.mustRevealInfluence)) return;
+  delete action.needsTimeoutAfterReveal;
+
+  // Disconnected people we're holding the action for.
+  const waitingOn = playersWeAreWaitingFor(room);
+  if (waitingOn.length > 0 && (initial || room.pendingResponses.size === 0)) {
+    pauseAction(room, waitingOn);
+    return;
+  }
+  if (action.pausedForDisconnection) {
+    if (waitingOn.length > 0) return; // still paused
+    action.pausedForDisconnection = false;
+    addLogToRoom(room, `Everyone is back - the action resumes`, 'info');
+  }
+
+  // Everyone who could respond has.
+  if (room.pendingResponses.size === 0) {
+    if (action.phase === 'block') {
+      finishUnchallengedBlock(room);
+    } else {
+      if (action.action === 'foreignAid') {
+        addLogToRoom(room, `No one blocked Foreign Aid`, 'info');
+      }
+      resolveAction(room);
+    }
+    return;
+  }
+
+  // Otherwise: people are still deciding. Make sure their clock is running.
+  if (!action.responseTimeout) startResponseTimer(room);
+}
+
+// Someone came back. Let them answer the action in front of them (they weren't on the list of
+// responders while they were away) and un-pause it if they were the one it was waiting for.
+function handlePlayerReconnected(room, player) {
+  if (room.state !== 'playing') return;
+  const action = room.actionInProgress;
+
+  if (action && player.alive && !player.hasLeft && !action.pendingChallengeResolution && !action.pendingBlockChallengeResolution) {
+    let canRespond = false;
+    if (action.phase === 'block') {
+      canRespond = player.id !== action.blockerId;
+    } else if (action.phase === 'waiting') {
+      canRespond = player.id !== action.playerId && (!action.postChallengeBlocking || player.id === action.targetId);
+    }
+    if (canRespond && !(action.responses && action.responses[player.id]) && !room.pendingResponses.has(player.id)) {
+      room.pendingResponses.add(player.id);
+      action.totalResponders = (action.totalResponders || 0) + 1;
+    }
+  }
+  reconcileGame(room);
+}
+
+// When a player stops being able to take part in an Examine (they were eliminated or left), release
+// whoever was waiting on them. Returns the examiner that was released, if any. The examiner can only
+// finish after being shown a card, so without this an Examine whose target dies - including by
+// losing a challenge on their last card - waits forever.
+function releaseExamineLinks(room, player) {
+  let releasedExaminer = null;
+  player.mustShowCardToExaminer = false;
+  player.examinedBy = null;
+  if (player.showCardTimeout) { clearTimeout(player.showCardTimeout); player.showCardTimeout = null; }
+  if (player.examineTimeout) { clearTimeout(player.examineTimeout); player.examineTimeout = null; }
+  room.players.forEach(other => {
+    if (other.id === player.id) return;
+    if (other.mustChooseExamine && other.examineTargetId === player.id) {
+      other.mustChooseExamine = false;
+      other.examineTargetId = null;
+      other.examinedCard = null;
+      other.examinedCardIndex = null;
+      if (other.examineTimeout) { clearTimeout(other.examineTimeout); other.examineTimeout = null; }
+      releasedExaminer = other;
+    }
+    if (other.mustShowCardToExaminer && other.examinedBy === player.id) {
+      other.mustShowCardToExaminer = false;
+      other.examinedBy = null;
+      if (other.showCardTimeout) { clearTimeout(other.showCardTimeout); other.showCardTimeout = null; }
+    }
+  });
+  return releasedExaminer;
+}
+
+// "Has anything stalled?" Call after anything that changes who is in the game.
+function reconcileGame(room) {
+  if (room.state !== 'playing') return;
+  if (room.actionInProgress) {
+    settleAction(room);
+  } else {
+    advanceIfStalled(room);
+  }
+}
+
 function getPublicGameState(room, socketId, isSpectator = false) {
   const player = getPlayerBySocketId(room, socketId);
   const spectator = getSpectatorBySocketId(room, socketId);
@@ -1902,6 +2372,14 @@ function startGame(room) {
     return { success: false, error: `Need 2-${maxPlayers} players` };
   }
 
+  // Ratings used for the Elo calculation are the ones at the START of the game, not whatever
+  // they were when each player joined the lobby (which can be long ago, or before another game finished).
+  room.players.forEach(p => {
+    if (!p.userId) return;
+    const fresh = db.prepare('SELECT * FROM user_stats WHERE user_id = ?').get(p.userId);
+    if (fresh) p.stats = fresh;
+  });
+
   // Randomize player order with proper Fisher-Yates shuffle
   fisherYatesShuffle(room.players);
 
@@ -1927,6 +2405,7 @@ function startGame(room) {
   room.deck = shuffleDeck(room.useInquisitor, room.players.length);
   room.state = 'playing';
   room.currentPlayerIndex = 0;
+  room.turnOpen = true;
   room.gameStartTime = new Date(); // Record game start time
 
   // Deal 2 cards to each player
@@ -2114,6 +2593,8 @@ function performAction(room, socketId, action, targetId) {
     if (player.gameStats) player.gameStats.coinsSpent += actionData.cost;
   }
 
+  room.turnOpen = false; // from here until nextTurn(), this player's action is under way
+
   room.actionInProgress = {
     action,
     playerId: player.id,
@@ -2150,57 +2631,23 @@ function performAction(room, socketId, action, targetId) {
     if (player.gameStats) player.gameStats.cardsClaimed.add('Inquisitor');
   }
 
-  // If action can be challenged or blocked, wait for responses
   if (actionData.challengeable || actionData.blockable) {
-    // Determine who can respond
-    let eligibleResponders;
-    
+    // Everyone alive and connected (other than the actor) gets to respond. Anyone who is
+    // disconnected can't; settleAction() holds the action if the TARGET is one of them, lets it
+    // carry on when they're back, and cancels it if they forfeit.
+    const eligibleResponders = room.players.filter(p => p.alive && p.id !== player.id && !p.disconnected);
+
     if (actionData.blockable && targetId) {
-      // For targeted blockable actions (steal, assassinate), only the target can block
-      // But anyone can still challenge
-      eligibleResponders = room.players.filter(p => p.alive && p.id !== player.id && !p.disconnected);
-      
-      // Mark who can actually block vs who can only challenge
+      // Anyone can still challenge, but only the target may block
       room.actionInProgress.blockableByTarget = true;
       room.actionInProgress.targetCanBlock = targetId;
-    } else {
-      // For non-targeted actions (foreign aid, tax, etc), anyone can respond
-      eligibleResponders = room.players.filter(p => p.alive && p.id !== player.id && !p.disconnected);
     }
-    
+
     room.pendingResponses = new Set(eligibleResponders.map(p => p.id));
     room.actionInProgress.totalResponders = eligibleResponders.length;
     room.actionInProgress.respondedCount = 0;
-    
-    // If no one can respond (e.g., all other players are disconnected), resolve immediately
-    if (eligibleResponders.length === 0) {
-      resolveAction(room);
-      return { success: true };
-    }
-    
-    // Check if target is disconnected (for blockable actions)
-    const targetIsDisconnected = targetPlayer && targetPlayer.disconnected;
-    
-    if (targetIsDisconnected) {
-      room.actionInProgress.pausedForDisconnection = true;
-      addLogToRoom(room, `Waiting for ${getDisplayName(room, targetPlayer)} to reconnect to respond to this action...`, 'info');
-    } else {
-      // Set timeout for responses (15 seconds)
-      const timeoutId = setTimeout(() => {
-        if (room.actionInProgress && room.actionInProgress.phase === 'waiting') {
-          // Log that no one responded
-          if (room.actionInProgress.action === 'foreignAid') {
-            addLogToRoom(room, `No one blocked Foreign Aid`, 'info');
-          }
-          resolveAction(room);
-          emitToRoom(room.code, 'gameState');
-        }
-      }, 15000); // 15 seconds
-      
-      // Store at both levels so we always have a reference
-      room.actionInProgress.responseTimeout = timeoutId;
-      room.responseTimeout = timeoutId;
-    }
+
+    settleAction(room, { initial: true });
   } else {
     // No responses needed, resolve immediately
     resolveAction(room);
@@ -2297,104 +2744,7 @@ function respondToAction(room, socketId, response) {
   } else if (response.type === 'block') {
     handleBlock(room, player.id, response.blockCard);
   } else if (response.type === 'pass') {
-    // Check if all CONNECTED players have responded
-    if (room.actionInProgress.phase === 'block') {
-      // In block phase, if everyone who can respond has passed
-      if (room.pendingResponses.size === 0) {
-        // Check if there are disconnected players who could have challenged
-        const hasDisconnectedChallengers = room.players.some(p => 
-          p.alive && 
-          p.id !== room.actionInProgress.blockerId && 
-          p.disconnected
-        );
-        
-        if (!hasDisconnectedChallengers) {
-          // No disconnected players waiting - block succeeds
-          const blocker = getPlayerById(room, room.actionInProgress.blockerId);
-          const originalActor = getPlayerById(room, room.actionInProgress.playerId);
-          
-          if (blocker && blocker.gameStats) {
-            // Check if they actually had the blocking card
-            const hasCard = blocker.influences.some(inf => !inf.revealed && inf.card === room.actionInProgress.blockCard);
-            if (hasCard) {
-              // Had the card - successful claim defense
-              blocker.gameStats.claimsDefended += 1;
-            } else {
-              // Didn't have the card - successful bluff!
-              blocker.gameStats.bluffsSucceeded += 1;
-            }
-            
-            // Track block-specific stats
-            if (room.actionInProgress.action === 'steal') {
-              blocker.gameStats.stealsBlocked += 1;
-            } else if (room.actionInProgress.action === 'assassinate') {
-              blocker.gameStats.contessaSucceeded += 1;
-            } else if (room.actionInProgress.action === 'foreignAid') {
-              blocker.gameStats.foreignaidblockSucceeded += 1;
-            }
-          }
-          
-          // Track stats for the original actor whose action was blocked
-          if (originalActor && originalActor.gameStats) {
-            if (room.actionInProgress.action === 'foreignAid') {
-              originalActor.gameStats.foreignaidDenied += 1;
-            } else if (room.actionInProgress.action === 'assassinate') {
-              originalActor.gameStats.assassinationsFailed += 1;
-            }
-          }
-          
-          if (room.actionInProgress.action === 'foreignAid') {
-            addLogToRoom(room, `No one challenges the block. Foreign Aid is blocked!`, 'success', room.actionInProgress.blockCard);
-          } else {
-            addLogToRoom(room, `No one challenges the block. The action is blocked!`, 'success', room.actionInProgress.blockCard);
-          }
-          clearActionAndTimeout(room);
-          nextTurn(room);
-        } else {
-          // Still waiting for disconnected players - pause
-          if (!room.actionInProgress.pausedForDisconnection) {
-            room.actionInProgress.pausedForDisconnection = true;
-            const disconnectedNames = room.players
-              .filter(p => p.alive && p.id !== room.actionInProgress.blockerId && p.disconnected)
-              .map(p => getDisplayName(room, p))
-              .join(', ');
-            addLogToRoom(room, `Waiting for ${disconnectedNames} to reconnect to respond to block...`, 'info');
-            
-            // Clear any existing timeout
-            if (room.actionInProgress.responseTimeout) {
-              clearTimeout(room.actionInProgress.responseTimeout);
-              room.actionInProgress.responseTimeout = null;
-            }
-          }
-        }
-      }
-    } else if (room.pendingResponses.size === 0) {
-      // All connected players passed on challenging/blocking in action phase
-      // Check if target is disconnected (for blockable actions)
-      const targetPlayer = room.actionInProgress.targetId ? 
-        getPlayerById(room, room.actionInProgress.targetId) : null;
-      const targetIsDisconnected = targetPlayer && targetPlayer.disconnected;
-      
-      if (!targetIsDisconnected) {
-        // No disconnected target - resolve action
-        if (room.actionInProgress.action === 'foreignAid') {
-          addLogToRoom(room, `No one blocked Foreign Aid`, 'info');
-        }
-        resolveAction(room);
-      } else {
-        // Target is disconnected - pause and wait
-        if (!room.actionInProgress.pausedForDisconnection) {
-          room.actionInProgress.pausedForDisconnection = true;
-          addLogToRoom(room, `Waiting for ${getDisplayName(room, targetPlayer)} to reconnect to respond to this action...`, 'info');
-          
-          // Clear any existing timeout
-          if (room.actionInProgress.responseTimeout) {
-            clearTimeout(room.actionInProgress.responseTimeout);
-            room.actionInProgress.responseTimeout = null;
-          }
-        }
-      }
-    }
+    settleAction(room);
   }
 
   return { success: true };
@@ -2407,10 +2757,7 @@ function handleChallenge(room, challengerId) {
   const actionData = ACTIONS[action.action];
 
   // Clear any existing timer since challenge resolves the action
-  if (action.responseTimeout) {
-    clearTimeout(action.responseTimeout);
-    action.responseTimeout = null;
-  }
+  stopResponseTimer(room);
 
   addLogToRoom(room, `${getDisplayName(room, challenger)} challenges ${getDisplayName(room, actor)}!`, 'challenge');
   addLogToRoom(room, `${getDisplayName(room, actor)} must reveal a card`, 'info');
@@ -2448,7 +2795,7 @@ function handleChallenge(room, challengerId) {
         }
       }
     }
-  }, 15000); // 15 seconds
+  }, DECISION_TIMEOUT_MS);
   
   emitToRoom(room.code, 'gameState');
 }
@@ -2456,136 +2803,36 @@ function handleChallenge(room, challengerId) {
 function handleBlock(room, blockerId, blockCard) {
   const action = room.actionInProgress;
   const blocker = getPlayerById(room, blockerId);
-  
+
   // Track card claims for achievements
   if (blocker && blocker.gameStats) {
     blocker.gameStats.cardsClaimed.add(blockCard);
   }
-  
+
   if (action.action === 'foreignAid') {
     addLogToRoom(room, `${getDisplayName(room, blocker)} claims to be the ${blockCard} and blocks Foreign Aid`, 'block', blockCard);
   } else {
     addLogToRoom(room, `${getDisplayName(room, blocker)} claims to be the ${blockCard} and blocks!`, 'block', blockCard);
   }
-  
+
+  // The clock for the original action no longer applies; a new one starts for the block.
+  stopResponseTimer(room);
+
   // Now the block can be challenged by ANY player
-  room.actionInProgress.phase = 'block';
-  room.actionInProgress.responses = {}; // fresh slate: players who already said "Allow" to the action itself must still be able to answer the block
-  room.actionInProgress.blockerId = blockerId;
-  room.actionInProgress.blockCard = blockCard;
-  
+  action.phase = 'block';
+  action.responses = {}; // fresh slate: players who already said "Allow" to the action itself must still be able to answer the block
+  action.blockerId = blockerId;
+  action.blockCard = blockCard;
+  action.pausedForDisconnection = false;
+
   // All players except the blocker can challenge
-  const eligibleChallengersList = room.players.filter(p => p.alive && p.id !== blockerId && !p.disconnected);
-  room.pendingResponses = new Set(eligibleChallengersList.map(p => p.id));
-  room.actionInProgress.totalResponders = eligibleChallengersList.length;
-  room.actionInProgress.respondedCount = 0;
-  
-  // If no one can challenge (e.g., all other players are disconnected), block succeeds immediately
-  if (eligibleChallengersList.length === 0) {
-    const blocker = getPlayerById(room, blockerId);
-    if (blocker && blocker.gameStats) {
-      const hasCard = blocker.influences.some(inf => !inf.revealed && inf.card === blockCard);
-      if (hasCard) {
-        blocker.gameStats.claimsDefended += 1;
-      } else {
-        blocker.gameStats.bluffsSucceeded += 1;
-      }
-      if (action.action === 'steal') {
-        blocker.gameStats.stealsBlocked += 1;
-      } else if (action.action === 'assassinate') {
-        blocker.gameStats.contessaSucceeded += 1;
-      } else if (action.action === 'foreignAid') {
-        blocker.gameStats.foreignaidblockSucceeded += 1;
-      }
-    }
-    
-    const originalActor = getPlayerById(room, action.playerId);
-    if (originalActor && originalActor.gameStats) {
-      if (action.action === 'foreignAid') {
-        originalActor.gameStats.foreignaidDenied += 1;
-      } else if (action.action === 'assassinate') {
-        originalActor.gameStats.assassinationsFailed += 1;
-      }
-    }
-    
-    if (action.action === 'foreignAid') {
-      addLogToRoom(room, `The block succeeds. Foreign Aid is blocked!`, 'success', blockCard);
-    } else {
-      addLogToRoom(room, `The block succeeds!`, 'success', blockCard);
-    }
-    clearActionAndTimeout(room);
-    nextTurn(room);
-    return;
-  }
-  
-  // Check if there are any disconnected players who could challenge
-  const hasDisconnectedChallengers = room.players.some(p => p.alive && p.id !== blockerId && p.disconnected);
-  
-  if (hasDisconnectedChallengers) {
-    room.actionInProgress.pausedForDisconnection = true;
-    const disconnectedNames = room.players
-      .filter(p => p.alive && p.id !== blockerId && p.disconnected)
-      .map(p => getDisplayName(room, p))
-      .join(', ');
-    addLogToRoom(room, `Waiting for ${disconnectedNames} to reconnect to respond to block...`, 'info');
-  } else {
-    // Clear any previous timeout before setting new one
-    if (room.responseTimeout) {
-      clearTimeout(room.responseTimeout);
-      room.responseTimeout = null;
-    }
-    
-    const timeoutId = setTimeout(() => {
-      if (room.actionInProgress && room.actionInProgress.phase === 'block') {
-        // Block succeeded without being challenged
-        const blocker = getPlayerById(room, room.actionInProgress.blockerId);
-        const originalActor = getPlayerById(room, room.actionInProgress.playerId);
-        
-        if (blocker && blocker.gameStats) {
-          // Check if they actually had the blocking card
-          const hasCard = blocker.influences.some(inf => !inf.revealed && inf.card === room.actionInProgress.blockCard);
-          if (hasCard) {
-            // Had the card - successful claim defense
-            blocker.gameStats.claimsDefended += 1;
-          } else {
-            // Didn't have the card - successful bluff!
-            blocker.gameStats.bluffsSucceeded += 1;
-          }
-          
-          // Track block-specific stats
-          if (action.action === 'steal') {
-            blocker.gameStats.stealsBlocked += 1;
-          } else if (action.action === 'assassinate') {
-            blocker.gameStats.contessaSucceeded += 1;
-          } else if (action.action === 'foreignAid') {
-            blocker.gameStats.foreignaidblockSucceeded += 1;
-          }
-        }
-        
-        // Track stats for the original actor whose action was blocked
-        if (originalActor && originalActor.gameStats) {
-          if (action.action === 'foreignAid') {
-            originalActor.gameStats.foreignaidDenied += 1;
-          } else if (action.action === 'assassinate') {
-            originalActor.gameStats.assassinationsFailed += 1;
-          }
-        }
-        
-        if (action.action === 'foreignAid') {
-          addLogToRoom(room, `No one challenges the block. Foreign Aid is blocked!`, 'success', blockCard);
-        } else {
-          addLogToRoom(room, `No one challenges the block. The action is blocked!`, 'success', blockCard);
-        }
-        clearActionAndTimeout(room);
-        nextTurn(room);
-        emitToRoom(room.code, 'gameState');
-      }
-    }, 15000); // 15 seconds
-    
-    // Store at both levels so we always have a reference
-    room.actionInProgress.responseTimeout = timeoutId;
-    room.responseTimeout = timeoutId;
-  }
+  const eligibleChallengers = room.players.filter(p => p.alive && p.id !== blockerId && !p.disconnected);
+  room.pendingResponses = new Set(eligibleChallengers.map(p => p.id));
+  action.totalResponders = eligibleChallengers.length;
+  action.respondedCount = 0;
+
+  // Nobody to challenge -> the block stands; someone away -> hold; otherwise start the clock
+  settleAction(room, { initial: true });
 }
 
 function challengeBlock(room, socketId) {
@@ -2621,10 +2868,7 @@ function challengeBlock(room, socketId) {
   room.pendingResponses.delete(challenger.id);
   
   // Clear any existing timer since challenge resolves the block
-  if (action.responseTimeout) {
-    clearTimeout(action.responseTimeout);
-    action.responseTimeout = null;
-  }
+  stopResponseTimer(room);
   
   addLogToRoom(room, `${getDisplayName(room, challenger)} challenges the block!`, 'challenge');
   addLogToRoom(room, `${getDisplayName(room, blocker)} must reveal a card`, 'info');
@@ -2659,7 +2903,7 @@ function challengeBlock(room, socketId) {
         }
       }
     }
-  }, 15000); // 15 seconds
+  }, DECISION_TIMEOUT_MS);
   
   emitToRoom(room.code, 'gameState');
   return { success: true };
@@ -2770,10 +3014,10 @@ function resolveAction(room) {
               nextTurn(room);
               emitToRoom(room.code, 'gameState');
             }
-          }, 15000); // 15 seconds
+          }, DECISION_TIMEOUT_MS);
           
           addLogToRoom(room, `${getDisplayName(room, actor)} draws 1 card to exchange`, 'info', 'Inquisitor');
-          room.actionInProgress = null;
+          clearActionAndTimeout(room);
           emitToRoom(room.code, 'gameState');
           return;
         }
@@ -2801,10 +3045,10 @@ function resolveAction(room) {
               nextTurn(room);
               emitToRoom(room.code, 'gameState');
             }
-          }, 15000); // 15 seconds
+          }, DECISION_TIMEOUT_MS);
           
           addLogToRoom(room, `${getDisplayName(room, actor)} draws 2 cards to exchange`, 'info', 'Ambassador');
-          room.actionInProgress = null;
+          clearActionAndTimeout(room);
           emitToRoom(room.code, 'gameState');
           return;
         }
@@ -2837,10 +3081,10 @@ function resolveAction(room) {
                 emitToRoom(room.code, 'gameState');
               }
             }
-          }, 15000); // 15 seconds
+          }, DECISION_TIMEOUT_MS);
           
           addLogToRoom(room, `${getDisplayName(room, target)} must show a card to ${getDisplayName(room, actor)}`, 'info', 'Inquisitor');
-          room.actionInProgress = null;
+          clearActionAndTimeout(room);
           emitToRoom(room.code, 'gameState');
           return;
         } else {
@@ -2904,7 +3148,7 @@ function loseInfluence(room, playerId, count = 1, causedByPlayerId = null, isLos
           }
         }
       }
-    }, 15000); // 15 seconds
+    }, DECISION_TIMEOUT_MS);
     
     emitToRoom(room.code, 'gameState');
   }
@@ -3016,7 +3260,7 @@ function showCardToExaminer(room, playerId, cardIndex) {
         completeExamine(room, examiner.id, false);
         emitToRoom(room.code, 'gameState');
       }
-    }, 15000); // 15 seconds
+    }, DECISION_TIMEOUT_MS);
   }
 
   player.mustShowCardToExaminer = false;
@@ -3395,6 +3639,10 @@ function revealInfluence(room, playerId, cardIndex) {
       }
     }
     
+    const releasedExaminer = releaseExamineLinks(room, player);
+    if (releasedExaminer) {
+      addLogToRoom(room, `${getDisplayName(room, releasedExaminer)}'s examine ends - the player is out.`, 'info');
+    }
     addLogToRoom(room, `${getDisplayName(room, player)} is eliminated from the game!`, 'info');
     checkWinCondition(room);
     
@@ -3403,10 +3651,13 @@ function revealInfluence(room, playerId, cardIndex) {
     if (room.state !== 'ended') {
       const othersWaiting = room.players.some(p => p.mustRevealInfluence);
       if (!othersWaiting) {
-        if (room.actionInProgress) {
-          room.actionInProgress = null;
+        if (room.actionInProgress && (room.actionInProgress.phase === 'waiting' || room.actionInProgress.phase === 'block')) {
+          // e.g. the challenger died losing a challenge: the proven action still has to play out
+          settleAction(room);
+        } else {
+          clearActionAndTimeout(room);
+          nextTurn(room);
         }
-        nextTurn(room);
       }
     }
     
@@ -3433,33 +3684,22 @@ function revealInfluence(room, playerId, cardIndex) {
   const othersWaiting = room.players.some(p => p.mustRevealInfluence);
   if (!othersWaiting) {
     // All reveals complete, check if action is still waiting for responses (blocking phase)
-    if (room.actionInProgress && room.actionInProgress.phase === 'waiting') {
-      // If we need to set up a timeout (after challenge resolution), do it now
-      if (room.actionInProgress.needsTimeoutAfterReveal) {
-        delete room.actionInProgress.needsTimeoutAfterReveal;
-        
-        // Set timeout for target to respond to the blocking phase
-        const timeoutId = setTimeout(() => {
-          if (room.actionInProgress && room.actionInProgress.phase === 'waiting') {
-            resolveAction(room);
-            emitToRoom(room.code, 'gameState');
-          }
-        }, 15000); // 15 seconds
-        
-        room.actionInProgress.responseTimeout = timeoutId;
-        room.responseTimeout = timeoutId;
-      }
-      
-      // Action is waiting for block response, emit state and don't advance turn yet
+    if (room.actionInProgress && (room.actionInProgress.phase === 'waiting' || room.actionInProgress.phase === 'block')) {
+      // The action is still waiting on responses (e.g. the target's chance to block after a failed
+      // challenge). Pick it back up: start its clock, or settle it if nobody is left to answer.
+      settleAction(room);
       emitToRoom(room.code, 'gameState');
       return { success: true };
     }
-    
+
     // No action waiting, continue game
-    if (room.actionInProgress) {
-      room.actionInProgress = null;
-    }
-    nextTurn(room);
+    if (room.actionInProgress && (room.actionInProgress.phase === 'waiting' || room.actionInProgress.phase === 'block')) {
+          // e.g. the challenger died losing a challenge: the proven action still has to play out
+          settleAction(room);
+        } else {
+          clearActionAndTimeout(room);
+          nextTurn(room);
+        }
   }
 
   return { success: true };
@@ -3489,6 +3729,9 @@ function checkWinCondition(room) {
     
     addLogToRoom(room, `${getDisplayName(room, winner)} wins the game!`, 'success');
     room.state = 'ended';
+    // Nothing should keep running once the game is over (a late timer used to fire into the finished game)
+    clearActionAndTimeout(room);
+    room.players.forEach(clearPlayerTimers);
     
     // Save game results to database
     saveGameResults(room);
@@ -3609,7 +3852,7 @@ function saveGameResults(room) {
         UPDATE user_stats
         SET games_played = games_played + 1,
             games_won = games_won + ?,
-            elo_rating = ?,
+            elo_rating = MAX(100, elo_rating + ?),
             
             influences_lost = influences_lost + ?,
             income_taken = income_taken + ?,
@@ -3648,7 +3891,7 @@ function saveGameResults(room) {
       
       updateStats.run(
         isWinner ? 1 : 0,
-        eloChange ? eloChange.newElo : (player.stats.elo_rating || 1200),
+        eloChange ? eloChange.change : 0, // the change is added to the rating as it is NOW (the old snapshot overwrote results from games played at the same time)
         
         player.gameStats.influencesLost,
         player.gameStats.incomeTaken,
@@ -3899,29 +4142,18 @@ function forfeitPlayerFromGame(room, playerIndex, logMessage) {
   player.mustShowCardToExaminer = false;
   player.influencesToLose = 0;
 
-  // If this player was part of an examine, release the other half. The examiner
-  // can now only finish after being shown a card, so an examine whose target
-  // leaves (or whose examiner leaves while the target is choosing) would
-  // otherwise freeze the game for everyone.
-  let releasedExaminer = null;
-  room.players.forEach(other => {
-    if (other.id === player.id) return;
-    if (other.mustChooseExamine && other.examineTargetId === player.id) {
-      other.mustChooseExamine = false;
-      other.examineTargetId = null;
-      other.examinedCard = null;
-      other.examinedCardIndex = null;
-      if (other.examineTimeout) { clearTimeout(other.examineTimeout); other.examineTimeout = null; }
-      releasedExaminer = other;
-    }
-    if (other.mustShowCardToExaminer && other.examinedBy === player.id) {
-      other.mustShowCardToExaminer = false;
-      other.examinedBy = null;
-      if (other.showCardTimeout) { clearTimeout(other.showCardTimeout); other.showCardTimeout = null; }
-    }
-  });
-  if (player.examineTimeout) { clearTimeout(player.examineTimeout); player.examineTimeout = null; }
-  if (player.showCardTimeout) { clearTimeout(player.showCardTimeout); player.showCardTimeout = null; }
+  // Their own auto-reveal / auto-exchange / auto-show timers have nothing left to do.
+  clearPlayerTimers(player);
+
+  // Cards they had drawn for an Exchange go back in the deck rather than vanishing.
+  if (player.exchangeCards) {
+    room.deck.push(...player.exchangeCards);
+    player.exchangeCards = null;
+    fisherYatesShuffle(room.deck);
+  }
+
+  // If this player was part of an examine, release the other half (see releaseExamineLinks).
+  const releasedExaminer = releaseExamineLinks(room, player);
 
   addLogToRoom(room, logMessage, 'info');
   if (revealedCards.length > 0) {
@@ -3930,18 +4162,26 @@ function forfeitPlayerFromGame(room, playerIndex, logMessage) {
 
   // Check win condition
   checkWinCondition(room);
+  if (room.state !== 'playing') return;
+
+  // It was their turn: whatever they had under way (and any challenge on it) is void.
+  if (room.currentPlayerIndex === playerIndex) {
+    clearActionAndTimeout(room);
+    room.pendingResponses = new Set();
+    nextTurn(room);
+    return;
+  }
 
   // The examiner's action can't finish now that the target is gone - move the game on.
-  if (releasedExaminer && room.state === 'playing' && room.currentPlayerIndex !== playerIndex) {
+  if (releasedExaminer) {
     addLogToRoom(room, `${getDisplayName(room, releasedExaminer)}'s examine ends - the player left.`, 'info');
     nextTurn(room);
+    return;
   }
 
-  // If it was their turn, advance to next player
-  if (room.currentPlayerIndex === playerIndex) {
-    room.actionInProgress = null;
-    nextTurn(room);
-  }
+  // Someone else left. Anything that was waiting on them (a response, a challenge, a block, the
+  // reveal that would have ended the turn) has to be re-examined, or it waits forever.
+  reconcileGame(room);
 }
 
 // Removes a player from a room for good, whichever treatment is appropriate
@@ -3981,6 +4221,15 @@ function cleanupRoomIfEmpty(room) {
   const activePlayers = room.players.filter(p => !p.hasLeft);
   const activeSpectators = room.spectators.filter(s => !s.hasLeft);
   if (activePlayers.length === 0 && activeSpectators.length === 0) {
+    clearActionAndTimeout(room);
+    room.players.forEach(p => {
+      clearPlayerTimers(p);
+      const key = `${room.code}-${p.id}`;
+      if (disconnectionTimers.has(key)) {
+        clearTimeout(disconnectionTimers.get(key));
+        disconnectionTimers.delete(key);
+      }
+    });
     rooms.delete(room.code);
     return true;
   }
@@ -3988,6 +4237,9 @@ function cleanupRoomIfEmpty(room) {
 }
 
 function nextTurn(room) {
+  // A timer (or a late reveal) can arrive after the game has ended or the table has emptied
+  if (room.state !== 'playing') return;
+
   // Check if anyone is still choosing cards for exchange
   const someoneExchanging = room.players.some(p => p.mustChooseExchange);
   if (someoneExchanging) {
@@ -4015,6 +4267,7 @@ function nextTurn(room) {
   }
   
   room.currentPlayerIndex = next;
+  room.turnOpen = true;
   addLogToRoom(room, `--- ${getDisplayName(room, room.players[next])}'s turn ---`, 'info');
 }
 
@@ -6250,17 +6503,9 @@ io.on('connection', (socket) => {
     // passwords any faster than joining could.
     const alreadyInside = !!getPlayerBySocketId(room, socket.id) || !!getSpectatorBySocketId(room, socket.id);
     if (room.password && !alreadyInside) {
-      if (isSocketRateLimited(`${clientIP}:joinRoomPassword:${roomCode}`, 5, 60000)) {
-        callback({ success: false, error: 'Too many incorrect password attempts. Please wait a minute and try again.' });
-        return;
-      }
-      const supplied = typeof data.password === 'string' ? data.password : '';
-      if (room.password !== supplied) {
-        callback({
-          success: false,
-          passwordRequired: true,
-          error: supplied ? 'Incorrect password' : 'This room is password protected'
-        });
+      const check = checkRoomPassword(room, roomCode, clientIP, data.password);
+      if (!check.ok) {
+        callback({ success: false, passwordRequired: !!check.passwordRequired, error: check.error });
         return;
       }
     }
@@ -6428,18 +6673,9 @@ io.on('connection', (socket) => {
 
     // Check password if room is password protected
     if (room.password && !hasValidInvite) {
-      // Throttle attempts per (IP, room) rather than per-socket - a client
-      // could otherwise reset its budget just by disconnecting and
-      // reconnecting with a fresh socket.id. This is the socket-layer
-      // equivalent of authLimiter: express-rate-limit only covers HTTP
-      // requests, so without this a password could be brute-forced over the
-      // socket connection as fast as the network allows.
-      if (isSocketRateLimited(`${clientIP}:joinRoomPassword:${roomCode}`, 5, 60000)) {
-        callback({ success: false, error: 'Too many incorrect password attempts. Please wait a minute and try again.' });
-        return;
-      }
-      if (room.password !== password) {
-        callback({ success: false, error: 'Incorrect password' });
+      const check = checkRoomPassword(room, roomCode, clientIP, password);
+      if (!check.ok) {
+        callback({ success: false, passwordRequired: !!check.passwordRequired, error: check.error });
         return;
       }
     }
@@ -6623,69 +6859,9 @@ io.on('connection', (socket) => {
 
     addLogToRoom(room, `${getDisplayName(room, player)} reconnected!`, 'info');
     
-    // Check if there's an action paused waiting for this player
-    if (room.actionInProgress && room.actionInProgress.pausedForDisconnection) {
-      if (room.actionInProgress.phase === 'waiting') {
-        const targetId = room.actionInProgress.targetId;
-        if (targetId === player.id) {
-          // Check if all disconnected responders are now connected
-          const stillDisconnected = room.players.some(p => 
-            p.alive && 
-            p.id !== room.actionInProgress.playerId && 
-            p.disconnected &&
-            (!room.actionInProgress.targetId || p.id === room.actionInProgress.targetId)
-          );
-          
-          if (!stillDisconnected) {
-            // Resume the action - start countdown
-            room.actionInProgress.pausedForDisconnection = false;
-            addLogToRoom(room, `Action resumed - waiting for responses...`, 'info');
-            
-            // Start the timeout now
-            room.actionInProgress.responseTimeout = setTimeout(() => {
-              if (room.actionInProgress && room.actionInProgress.phase === 'waiting') {
-                if (room.actionInProgress.action === 'foreignAid') {
-                  addLogToRoom(room, `No one blocked Foreign Aid`, 'info');
-                }
-                resolveAction(room);
-                emitToRoom(room.code, 'gameState');
-              }
-            }, 15000); // 15 seconds
-          }
-        }
-      } else if (room.actionInProgress.phase === 'block') {
-        // Check if all disconnected challengers are now connected
-        const blockerId = room.actionInProgress.blockerId;
-        const stillDisconnected = room.players.some(p => 
-          p.alive && 
-          p.id !== blockerId && 
-          p.disconnected
-        );
-        
-        if (!stillDisconnected) {
-          // Resume the block challenge phase
-          room.actionInProgress.pausedForDisconnection = false;
-          addLogToRoom(room, `Block challenge resumed - waiting for responses...`, 'info');
-          
-          const action = room.actionInProgress;
-          const blockCard = room.actionInProgress.blockCard;
-          
-          room.actionInProgress.responseTimeout = setTimeout(() => {
-            if (room.actionInProgress && room.actionInProgress.phase === 'block') {
-              if (action.action === 'foreignAid') {
-                addLogToRoom(room, `No one challenges the block. Foreign Aid is blocked!`, 'success', blockCard);
-              } else {
-                addLogToRoom(room, `No one challenges the block. The action is blocked!`, 'success', blockCard);
-              }
-              room.actionInProgress = null;
-              nextTurn(room);
-              emitToRoom(room.code, 'gameState');
-            }
-          }, 15000); // 15 seconds
-        }
-      }
-    }
-    
+    // Let them answer whatever is waiting on them, and un-pause it if it was waiting for them
+    handlePlayerReconnected(room, player);
+
     callback({ success: true, reconnectToken: player.reconnectToken, gameState: getPublicGameState(room, socket.id, false) });
     emitToRoom(roomCode, 'gameState');
   });
@@ -7266,26 +7442,19 @@ const PORT = process.env.PORT || 3001;
 // project out on their own machine - specifically, TRUST_PROXY being set
 // (this app's own signal for "there's a proxy/tunnel in front of me") or
 // NODE_ENV=production.
-const INSECURE_DEFAULT_JWT_SECRET = 'coup-secret-key-change-in-production';
 function runStartupConfigChecks() {
   const looksLikeRealDeployment = TRUST_PROXY_MODE !== 'off' || process.env.NODE_ENV === 'production';
-  const usingDefaultSecret = !process.env.JWT_SECRET || process.env.JWT_SECRET === INSECURE_DEFAULT_JWT_SECRET;
 
-  if (usingDefaultSecret) {
-    if (looksLikeRealDeployment) {
-      console.error('');
-      console.error('❌ Refusing to start: this looks like a real, public-facing deployment (TRUST_PROXY or NODE_ENV=production is set), but JWT_SECRET is unset or still the insecure hardcoded default.');
-      console.error('   Anyone who knows that default can forge a valid login for any account, including an admin.');
-      console.error(`   Set JWT_SECRET to a long random string, e.g.: node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`);
-      console.error('   See .env.example / README.md "Configuration" for details.');
-      console.error('');
-      process.exit(1);
-    } else {
-      console.warn('');
-      console.warn('⚠️  JWT_SECRET is unset - using an insecure hardcoded default. This is fine for local testing only.');
-      console.warn('   Set a real JWT_SECRET before this is ever reachable from outside your own machine. See .env.example.');
-      console.warn('');
-    }
+  // A missing JWT_SECRET is fine now (auth.js generates and remembers a private one).
+  // A secret that was set but is short is easy to guess - refuse that on a real deployment.
+  const explicitSecret = process.env.JWT_SECRET;
+  if (explicitSecret && explicitSecret !== 'coup-secret-key-change-in-production' && explicitSecret.length < 32 && looksLikeRealDeployment) {
+    console.error('');
+    console.error('❌ Refusing to start: JWT_SECRET is set but shorter than 32 characters, and this looks like a real, public-facing deployment.');
+    console.error(`   Use a long random value, e.g.: node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`);
+    console.error('   (Or remove JWT_SECRET and a strong one is generated and remembered for you.)');
+    console.error('');
+    process.exit(1);
   }
 
   if (looksLikeRealDeployment && !emailService.isEmailConfigured()) {
@@ -7294,6 +7463,20 @@ function runStartupConfigChecks() {
     console.warn("   Anyone who can read these server logs could reset any account's password. See .env.example \"Email\" section.");
     console.warn('');
   }
+}
+
+// Says plainly who will become the super admin, so it isn't a surprise.
+function reportAdminSetup() {
+  try {
+    const admins = db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'").get().count;
+    if (admins > 0) return;
+    const initialAdmin = (process.env.INITIAL_ADMIN || '').trim();
+    if (initialAdmin) {
+      console.log(`🛡️  No admin exists yet. The account named "${initialAdmin}" becomes the super admin when it registers - nobody else will.`);
+    } else {
+      console.log('🛡️  No admin exists yet. The FIRST account registered becomes the super admin - register yours before anyone else can, or set INITIAL_ADMIN in .env to reserve a username.');
+    }
+  } catch (error) { /* purely informational */ }
 }
 
 // Initialize database and start server
@@ -7305,6 +7488,15 @@ function runStartupConfigChecks() {
 process.on('uncaughtException', (error) => {
   console.error('Uncaught exception (server kept running):', error);
 });
+// Stopping the server on purpose (Ctrl+C, a service stop, a container stop): write any
+// pending database changes first, then exit.
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach((signal) => {
+  process.on(signal, () => {
+    console.log(`${signal} received - saving the database and shutting down.`);
+    try { db.saveDatabaseNow(); } catch (error) { console.error('Could not save on shutdown:', error.message); }
+    process.exit(0);
+  });
+});
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection:', reason);
 });
@@ -7313,7 +7505,8 @@ async function startServer() {
   try {
     runStartupConfigChecks();
 
-    await db.initDatabase();
+    await db.initDatabase({ lock: true });
+    reportAdminSetup();
 
     // Because of the uncaughtException guard above, a failed listen() (port
     // already in use, etc.) would otherwise leave a zombie process running.

@@ -1,7 +1,11 @@
+backups/
 version/
 markdowns/
 node_modules/
 coup.db
+coup.db.lock
+coup.db.tmp
 .env
 .DS_Store
+.jwt-secret
 *.log

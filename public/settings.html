@@ -4,7 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Settings - Coup</title>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body {
       margin: 0;
@@ -47,6 +46,7 @@
       background: rgba(59, 130, 246, 0.2) !important;
     }
   </style>
+  <link rel="stylesheet" href="/tailwind.css">
 </head>
 <body class="text-white">
   <div class="max-w-7xl mx-auto p-4 md:p-8">
@@ -156,13 +156,31 @@
         <div class="stat-card rounded-lg p-5">
           <h3 class="text-xl font-bold mb-1 flex items-center gap-2">📧 Email Address</h3>
           <p class="text-gray-400 text-sm mb-3">
-            Optional. Used for future features like password recovery. Never displayed publicly.
+            Optional. Used only to recover your password; never shown publicly. We email a confirmation link
+            to a new address, and it isn't used for anything until you click it.
           </p>
+          <div id="emailStatus" class="text-sm mb-3 text-gray-400"></div>
           <input 
             type="email"
             id="emailInput" 
+            autocomplete="email"
             class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500"
             placeholder="your@email.com">
+          <input 
+            type="password"
+            id="emailPassword" 
+            autocomplete="current-password"
+            class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 mt-2 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-500"
+            placeholder="Current password (needed to change your email)">
+          <div class="flex flex-wrap gap-2 mt-3">
+            <button onclick="updateEmail()" class="bg-orange-600 hover:bg-orange-700 px-5 py-2 rounded font-bold transition-colors">
+              Update Email
+            </button>
+            <button id="resendEmailBtn" onclick="resendEmail()" class="hidden bg-gray-700 hover:bg-gray-600 px-5 py-2 rounded font-bold transition-colors">
+              Resend confirmation email
+            </button>
+          </div>
+          <div id="emailMsg" class="hidden text-sm mt-2"></div>
         </div>
       </div>
 
@@ -593,8 +611,7 @@
       bioInput.addEventListener('input', updateCharCount);
 
       // Email field
-      const emailInput = document.getElementById('emailInput');
-      emailInput.value = settings.email || '';
+      renderEmailStatus(settings);
 
       // Privacy toggles
       setToggle('privacyWinRate', 'labelWinRate', settings.privacy?.showWinRate);
@@ -750,7 +767,6 @@
       };
 
       const bio = document.getElementById('bioInput').value;
-      const email = document.getElementById('emailInput').value;
       const profanityFilter = document.getElementById('profanityFilter').checked;
 
       try {
@@ -766,7 +782,6 @@
             soundPreference: currentSettings.soundPreference,
             avatar: currentSettings.avatar,
             bio,
-            email,
             profanityFilter,
             privacy
           })
@@ -803,6 +818,90 @@
       });
     };
     document.head.appendChild(socketScript);
+
+    // --- Email (own card: needs your password, and new addresses must be confirmed) ---
+    function renderEmailStatus(settings) {
+      const status = document.getElementById('emailStatus');
+      const resend = document.getElementById('resendEmailBtn');
+      const email = settings.email || '';
+      const pending = settings.pendingEmail || '';
+
+      document.getElementById('emailInput').value = pending || email;
+      resend.classList.add('hidden');
+
+      if (pending) {
+        status.textContent = `Waiting for you to confirm ${pending}. ` + (email
+          ? `Until you do, ${email} stays in use.`
+          : 'Until you do, password reset by email is off.');
+        status.className = 'text-sm mb-3 text-yellow-300';
+        resend.classList.remove('hidden');
+      } else if (email && settings.emailVerified) {
+        status.textContent = `✓ ${email} is confirmed and will be used for password reset.`;
+        status.className = 'text-sm mb-3 text-green-400';
+      } else if (email) {
+        status.textContent = `${email} hasn't been confirmed, so it isn't used for password reset yet.`;
+        status.className = 'text-sm mb-3 text-yellow-300';
+        resend.classList.remove('hidden');
+      } else {
+        status.textContent = 'No email address. Without one, a forgotten password can only be reset by an admin.';
+        status.className = 'text-sm mb-3 text-gray-400';
+      }
+    }
+
+    function showEmailMsg(text, ok) {
+      const el = document.getElementById('emailMsg');
+      el.textContent = text;
+      el.className = 'text-sm mt-2 ' + (ok ? 'text-green-400' : 'text-red-400');
+    }
+
+    async function refreshEmailStatus() {
+      try {
+        const res = await fetch(`${API_BASE}/api/user/settings`, { headers: { 'Authorization': `Bearer ${authToken}` } });
+        if (res.ok) renderEmailStatus(await res.json());
+      } catch (e) { /* the status line just stays as it was */ }
+    }
+
+    async function updateEmail() {
+      const email = document.getElementById('emailInput').value.trim();
+      const currentPassword = document.getElementById('emailPassword').value;
+      if (!currentPassword) { showEmailMsg('Enter your current password to change your email.', false); return; }
+
+      try {
+        const res = await fetch(`${API_BASE}/api/user/email`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
+          body: JSON.stringify({ email, currentPassword })
+        });
+        const data = await res.json();
+        if (!res.ok) { showEmailMsg(data.error || 'Could not update your email.', false); return; }
+
+        document.getElementById('emailPassword').value = '';
+        if (data.status === 'verification_sent') {
+          showEmailMsg(`We sent a confirmation link to ${email.toLowerCase()}. It won't be used until you click it.`, true);
+        } else if (data.status === 'removed') {
+          showEmailMsg('Email address removed.', true);
+        } else {
+          showEmailMsg('That is already your confirmed address.', true);
+        }
+        refreshEmailStatus();
+      } catch (e) {
+        showEmailMsg('Network error. Please try again.', false);
+      }
+    }
+
+    async function resendEmail() {
+      try {
+        const res = await fetch(`${API_BASE}/api/user/email/resend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${authToken}` },
+          body: '{}'
+        });
+        const data = await res.json();
+        showEmailMsg(res.ok ? 'Confirmation email sent again.' : (data.error || 'Could not send the email.'), res.ok);
+      } catch (e) {
+        showEmailMsg('Network error. Please try again.', false);
+      }
+    }
 
     async function changePassword() {
       // Hide previous messages

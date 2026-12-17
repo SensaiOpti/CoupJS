@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Confirm Email - Coup</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue', sans-serif;
+    }
+  </style>
+  <link rel="stylesheet" href="/tailwind.css">
+</head>
+<body class="bg-gradient-to-br from-red-900 via-gray-900 to-black text-white min-h-screen">
+  <div class="max-w-md mx-auto p-8">
+    <div class="text-center mb-8 mt-12">
+      <h1 class="text-5xl font-bold text-red-500 mb-2">COUP</h1>
+      <p class="text-gray-400">Confirm your email address</p>
+    </div>
+
+    <div id="workingState" class="bg-gray-800 rounded-lg p-8 shadow-2xl text-center">
+      <div class="text-4xl mb-3">⏳</div>
+      <h2 class="text-xl font-bold">Confirming...</h2>
+    </div>
+
+    <div id="successState" class="hidden bg-gray-800 rounded-lg p-8 shadow-2xl text-center">
+      <div class="text-4xl mb-3">✅</div>
+      <h2 class="text-xl font-bold mb-2">Email confirmed!</h2>
+      <p class="text-gray-400 text-sm mb-6">This address can now be used to recover your password.</p>
+      <a href="/lobby.html" class="inline-block bg-red-600 hover:bg-red-700 px-6 py-3 rounded font-bold">Go to the Lobby</a>
+    </div>
+
+    <div id="failState" class="hidden bg-gray-800 rounded-lg p-8 shadow-2xl text-center">
+      <div class="text-4xl mb-3">🔗</div>
+      <h2 class="text-xl font-bold mb-2">We couldn't confirm that</h2>
+      <p id="failMessage" class="text-gray-400 text-sm mb-6"></p>
+      <a href="/settings.html" class="inline-block bg-red-600 hover:bg-red-700 px-6 py-3 rounded font-bold">Go to Settings</a>
+    </div>
+  </div>
+
+  <script>
+    function showState(id) {
+      ['workingState', 'successState', 'failState'].forEach(stateId => {
+        document.getElementById(stateId).classList.toggle('hidden', stateId !== id);
+      });
+    }
+
+    (async () => {
+      const token = new URLSearchParams(window.location.search).get('token');
+      if (!token) {
+        document.getElementById('failMessage').textContent = 'This link is missing its token. Please use the link from your email, or request a new one in Settings.';
+        showState('failState');
+        return;
+      }
+      try {
+        const response = await fetch('/api/verify-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token })
+        });
+        const data = await response.json();
+        if (data.success) {
+          showState('successState');
+        } else {
+          document.getElementById('failMessage').textContent = data.error || 'This link has expired or was already used. You can request a new one in Settings.';
+          showState('failState');
+        }
+      } catch (error) {
+        document.getElementById('failMessage').textContent = 'Connection error. Please try the link again.';
+        showState('failState');
+      }
+    })();
+  </script>
+</body>
+</html>
